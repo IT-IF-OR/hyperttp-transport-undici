@@ -1,0 +1,7 @@
+{
+  "version": 3,
+  "sources": ["../src/index.ts"],
+  "sourcesContent": ["declare module \"@hyperttp/types\" {\n  interface TransportCapabilityMap {\n    /**\n     * @ru \u0412\u043E\u0437\u043C\u043E\u0436\u043D\u043E\u0441\u0442\u044C \u0440\u0430\u0431\u043E\u0442\u044B \u0441 HTTP/1.1; \u0434\u043E\u0441\u0442\u0443\u043F\u043D\u043E\u0441\u0442\u044C \u043F\u0440\u043E\u0432\u0435\u0440\u044F\u0435\u0442\u0441\u044F \u0447\u0435\u0440\u0435\u0437 supports().\n     * @en HTTP/1.1 capability; availability is checked through supports().\n     */\n    \"http/1.1\": true;\n    /**\n     * @ru \u0412\u043E\u0437\u043C\u043E\u0436\u043D\u043E\u0441\u0442\u044C \u0440\u0430\u0431\u043E\u0442\u044B \u0441 HTTP/2; \u0434\u043E\u0441\u0442\u0443\u043F\u043D\u043E\u0441\u0442\u044C \u0437\u0430\u0432\u0438\u0441\u0438\u0442 \u043E\u0442 \u0440\u043E\u043B\u0438 \u0438 \u043A\u043E\u043D\u0444\u0438\u0433\u0443\u0440\u0430\u0446\u0438\u0438 \u0442\u0440\u0430\u043D\u0441\u043F\u043E\u0440\u0442\u0430.\n     * @en HTTP/2 capability; availability depends on transport role and configuration.\n     */\n    \"http/2\": true;\n  }\n\n  interface HyperClientOptions {\n    /** Prefer HTTP/2 transport selection for REST and gRPC without modifying global fetch. */\n    http2?: boolean;\n  }\n}\n\nexport { UndiciTransport } from \"./undici.js\";\n"],
+  "mappings": "aAoBA,OAAS,oBAAuB",
+  "names": []
+}
