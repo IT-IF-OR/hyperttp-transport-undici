@@ -1,8 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { MockAgent, setGlobalDispatcher, getGlobalDispatcher } from "undici";
-import { Readable } from "node:stream";
+import { MockAgent, setGlobalDispatcher, getGlobalDispatcher } from "undici/index.js";
 import { UndiciTransport } from "../src/index.js";
 import type { TransportRequest, TransportResponse } from "@hyperttp/types";
+import { brotliCompressSync, deflateSync, gzipSync } from "node:zlib";
+import { Readable } from "node:stream";
 
 const BASE_URL = "http://localhost:3000";
 
@@ -53,6 +54,15 @@ describe("UndiciTransport - Neutral Contract", () => {
     await transport.close();
     await mockAgent.close();
     setGlobalDispatcher(originalDispatcher);
+  });
+
+  it("reports client HTTP capabilities without claiming a server or HTTP/3", () => {
+    expect(transport.supports("rest")).toBe(true);
+    expect(transport.supports("http/1.1")).toBe(true);
+    expect(transport.supports("http/2")).toBe(true);
+    expect(transport.supports("http/1.1", "server")).toBe(false);
+    expect(transport.supports("http/2", "server")).toBe(false);
+    expect(transport.supports("http/3")).toBe(false);
   });
 
   it("executes GET and exposes the raw body stream", async () => {
@@ -160,6 +170,7 @@ describe("UndiciTransport - Neutral Contract", () => {
 
   it("supports Readable stream body", async () => {
     mockAgent.get(BASE_URL).intercept({ path: "/stream", method: "POST" }).reply(200, "ok");
+
     const response = await transport.execute(
       makeRequest({
         url: "/stream",
@@ -167,6 +178,7 @@ describe("UndiciTransport - Neutral Contract", () => {
         body: Readable.from(["hello"]),
       }),
     );
+
     expect(response.status).toBe(200);
   });
 
@@ -194,27 +206,35 @@ describe("UndiciTransport - Neutral Contract", () => {
 
   it("returns a Web ReadableStream when stream is enabled", async () => {
     mockAgent.get(BASE_URL).intercept({ path: "/stream-response" }).reply(200, "hello world");
+
     const response = await transport.execute(
       makeRequest({ url: "/stream-response", stream: true }),
     );
+
     const body = response.body as ReadableStream<Uint8Array>;
 
-    expect(body).not.toBeInstanceOf(Readable);
+    expect(body).toBeInstanceOf(ReadableStream);
     expect(typeof body.getReader).toBe("function");
 
     const reader = body.getReader();
     const { value, done } = await reader.read();
+
     expect(done).toBe(false);
     expect(new TextDecoder().decode(value)).toBe("hello world");
+
+    await reader.cancel();
   });
 
-  it("returns rawRequest body as a Node.js Readable stream", async () => {
+  it("returns a Web ReadableStream from rawRequest", async () => {
     mockAgent.get(BASE_URL).intercept({ path: "/raw-stream" }).reply(200, "hello raw");
-    const response = await transport.rawRequest("/raw-stream", "GET");
-    const body = response.body as NodeJS.ReadableStream;
 
-    expect(body).toBeInstanceOf(Readable);
-    expect(await readBody(response)).toBe("hello raw");
+    const response = await transport.rawRequest("/raw-stream", "GET");
+    const body = response.body as ReadableStream<Uint8Array>;
+
+    expect(body).toBeInstanceOf(ReadableStream);
+    expect(typeof body.getReader).toBe("function");
+
+    await expect(readBody(response)).resolves.toBe("hello raw");
   });
 
   it("propagates dispatcher errors", async () => {
@@ -264,5 +284,82 @@ describe("UndiciTransport - Neutral Contract", () => {
     for (const response of results) {
       expect(response.status).toBe(200);
     }
+  });
+
+  type DumpableWebStream = ReadableStream<Uint8Array> & {
+    dump(): Promise<void>;
+  };
+
+  it("reuses the same dump method and cancels streaming responses", async () => {
+    mockAgent.get(BASE_URL).intercept({ path: "/dump-one" }).reply(200, "first");
+    mockAgent.get(BASE_URL).intercept({ path: "/dump-two" }).reply(200, "second");
+
+    const first = await transport.execute(makeRequest({ url: "/dump-one", stream: true }));
+    const second = await transport.execute(makeRequest({ url: "/dump-two", stream: true }));
+
+    const firstBody = first.body as DumpableWebStream;
+    const secondBody = second.body as DumpableWebStream;
+
+    expect(firstBody.dump).toBe(secondBody.dump);
+
+    await firstBody.dump();
+
+    const reader = firstBody.getReader();
+    await expect(reader.read()).resolves.toMatchObject({ done: true });
+    reader.releaseLock();
+
+    await secondBody.dump();
+  });
+
+  it("suppresses dump errors when the response stream is locked", async () => {
+    mockAgent.get(BASE_URL).intercept({ path: "/dump-locked" }).reply(200, "hello");
+
+    const response = await transport.execute(makeRequest({ url: "/dump-locked", stream: true }));
+
+    const body = response.body as DumpableWebStream;
+    const reader = body.getReader();
+
+    await expect(body.dump()).resolves.toBeUndefined();
+
+    await reader.cancel();
+    reader.releaseLock();
+  });
+
+  const compressionCases = [
+    { encoding: "gzip", compress: (value: string) => gzipSync(value) },
+    { encoding: "deflate", compress: (value: string) => deflateSync(value) },
+    { encoding: "br", compress: (value: string) => brotliCompressSync(value) },
+  ] as const;
+
+  it.each(compressionCases)(
+    "decompresses $encoding streaming responses",
+    async ({ encoding, compress }) => {
+      const payload = "Hyperttp streaming decompression test";
+      const path = `/compressed-${encoding}`;
+
+      mockAgent
+        .get(BASE_URL)
+        .intercept({ path })
+        .reply(200, compress(payload), {
+          headers: { "content-encoding": encoding },
+        });
+
+      const response = await transport.execute(makeRequest({ url: path, stream: true }));
+
+      expect(response.headers["content-encoding"]).toBeUndefined();
+      await expect(new Response(response.body as ReadableStream<Uint8Array>).text()).resolves.toBe(
+        payload,
+      );
+    },
+  );
+
+  it("returns a Web ReadableStream from rawRequest", async () => {
+    mockAgent.get(BASE_URL).intercept({ path: "/raw-stream" }).reply(200, "hello raw");
+
+    const response = await transport.rawRequest("/raw-stream", "GET");
+    const body = response.body as ReadableStream<Uint8Array>;
+
+    expect(typeof body.getReader).toBe("function");
+    await expect(readBody(response)).resolves.toBe("hello raw");
   });
 });

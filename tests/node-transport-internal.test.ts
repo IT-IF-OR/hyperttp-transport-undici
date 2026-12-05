@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { MockAgent, setGlobalDispatcher, getGlobalDispatcher } from "undici";
+import { MockAgent, setGlobalDispatcher, getGlobalDispatcher } from "undici/index.js";
 import { UndiciTransport } from "../src/index.js";
 import type { TransportRequest } from "@hyperttp/types";
 

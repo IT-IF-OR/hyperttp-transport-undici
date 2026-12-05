@@ -1,25 +1,24 @@
 import net from "node:net";
-import { Readable } from "node:stream";
 import tls from "node:tls";
 import type {
   HyperTransport,
-  HyperProtocolName,
+  TransportCapability,
+  TransportRole,
   TransportRequest,
   TransportResponse,
 } from "@hyperttp/types";
 import { CacheManager } from "hcacher";
-import { Dispatcher, Pool } from "undici";
+import { Dispatcher, Pool } from "undici/index.js";
 
 import type {
-  Fingerprint,
   PoolOptions,
   StealthOptions,
-  TransportResponsePayload,
   TransportStreamExtensions,
   UndiciTransportConfig,
 } from "./types/index.js";
 
-import { createDecompressNodeStream, decompressBuffer } from "./utils/decompress.js";
+import { applyStealthHeaders, getCiphersForProfile } from "./stealth.js";
+import { createDecompressWebStream, decompressBuffer, toWebStream } from "./utils/decompress.js";
 import { abortError, createPoolOptions, fastParseUrl, normalizeHeaders } from "./utils/helpers.js";
 
 const DEFAULT_BASE_URL = "http://localhost:3000";
@@ -32,104 +31,20 @@ type ExtendedTransportRequest = TransportRequest & {
   stream?: boolean;
 };
 
-const STEALTH_HEADER_PRESETS: Record<string, Record<string, string>> = {
-  chrome: {
-    "sec-ch-ua": '"Not/A)Brand";v="8", "Chromium";v="126", "Google Chrome";v="126"',
-    "sec-ch-ua-mobile": "?0",
-    "sec-ch-ua-platform": '"Linux"',
-    "sec-fetch-dest": "document",
-    "sec-fetch-mode": "navigate",
-    "sec-fetch-site": "none",
-    "sec-fetch-user": "?1",
-    "upgrade-insecure-requests": "1",
-    "accept-language": "en-US,en;q=0.9",
-  },
-  firefox: {
-    "sec-fetch-dest": "document",
-    "sec-fetch-mode": "navigate",
-    "sec-fetch-site": "none",
-    "accept-language": "en-US,en;q=0.5",
-    "upgrade-insecure-requests": "1",
-  },
-};
-
-const STEALTH_UA_PRESETS: Record<string, string> = {
-  chrome:
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-  firefox: "Mozilla/5.0 (X11; Linux; rv:126.0) Gecko/20100101 Firefox/126.0",
-  safari:
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
-  edge: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 Edg/126.0.0.0",
-};
-
-function getCiphersForProfile(fingerprint: Fingerprint | undefined): string {
-  if (!fingerprint) return "";
-  switch (fingerprint) {
-    case "chrome":
-    case "edge":
-      return "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256";
-    case "firefox":
-      return "TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_256_GCM_SHA384:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256";
-    case "safari":
-      return "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384";
-    default:
-      return "";
-  }
-}
-
-function applyStealthHeaders(
-  headers: Record<string, string>,
-  stealth: StealthOptions,
-): Record<string, string> {
-  if (!stealth?.fingerprint) return headers;
-
-  const presetName = stealth.fingerprint;
-  const presetHeaders = STEALTH_HEADER_PRESETS[presetName];
-
-  if (presetHeaders) {
-    for (const key in presetHeaders) {
-      if (headers[key] === undefined) {
-        headers[key] = presetHeaders[key]!;
-      }
-    }
-  }
-
-  const currentUA = headers["user-agent"];
-  if (currentUA === undefined || currentUA === "hyperttp/2.0" || currentUA === "Hyperttp/2.0") {
-    const browserUA = STEALTH_UA_PRESETS[presetName];
-    if (browserUA) {
-      headers["user-agent"] = browserUA;
-    }
-  }
-
-  return headers;
-}
-
-function toTransportStream(body: Readable): ReadableStream<Uint8Array> & TransportStreamExtensions {
-  const bodyWeb = Readable.toWeb(body) as ReadableStream<Uint8Array> & TransportStreamExtensions;
-
-  bodyWeb.dump = async (): Promise<void> => {
-    try {
-      await bodyWeb.cancel();
-    } catch {
-      //
-    }
-  };
-
-  return bodyWeb;
-}
-
 function headersToFlatArray(headers: Record<string, string>): string[] {
   const flat: string[] = [];
+
   for (const key in headers) {
     flat.push(key, headers[key]!);
   }
+
   return flat;
 }
 
 export class UndiciTransport implements HyperTransport {
   public readonly protocols = ["rest"] as const;
   public config: UndiciTransportConfig;
+
   private readonly pool: Dispatcher;
   private readonly isExternal: boolean;
   private readonly pools = new Map<string, Pool>();
@@ -140,6 +55,7 @@ export class UndiciTransport implements HyperTransport {
     string,
     { origin: string; path: string; fullUrl: string }
   >();
+
   private readonly urlCacheMaxSize = 1000;
 
   private readonly cookieStore: CacheManager<Record<string, string>>;
@@ -152,6 +68,7 @@ export class UndiciTransport implements HyperTransport {
     this.poolOptions = createPoolOptions(config);
 
     const cookieCfg = config?.network?.cookieCache;
+
     this.cookieStore = new CacheManager<Record<string, string>>({
       enabled: cookieCfg?.enabled ?? true,
       maxSize: cookieCfg?.maxSize ?? 256,
@@ -167,6 +84,7 @@ export class UndiciTransport implements HyperTransport {
     });
 
     const cacheCfg = config?.network?.cache;
+
     if (cacheCfg?.enabled !== false && (cacheCfg?.maxSize || cacheCfg?.ttl)) {
       this.responseCache = new CacheManager<TransportResponse>({
         enabled: cacheCfg?.enabled ?? true,
@@ -179,6 +97,7 @@ export class UndiciTransport implements HyperTransport {
     }
 
     const parsed = this.parseUrlCached(this.baseUrl);
+
     this.defaultOrigin = parsed.origin;
     this.pool = config.dispatcher ?? this.createNewPool(parsed.origin, config.stealth);
   }
@@ -193,22 +112,44 @@ export class UndiciTransport implements HyperTransport {
     fullUrl: string;
   } {
     const cached = this.fastUrlCache.get(url);
+
     if (cached) return cached;
 
     const parsed = fastParseUrl(url, this.baseUrl);
+
     if (this.fastUrlCache.size >= this.urlCacheMaxSize) {
       this.fastUrlCache.clear();
     }
+
     this.fastUrlCache.set(url, parsed);
+
     return parsed;
   }
 
-  public supports(protocol: HyperProtocolName): boolean {
-    return protocol === "rest";
+  public supports(capability: TransportCapability, role: TransportRole = "client"): boolean {
+    if (role === "server") return false;
+    if (capability === "http/1.1" || capability === "http/2") return true;
+    if (capability === "http/3") return false;
+    return capability === "rest";
   }
 
-  public execute(req: ExtendedTransportRequest): Promise<TransportResponse> {
+  /**
+   * @ru Выполняет запрос с распаковкой тела и сохранением завершающих заголовков.
+   * @en Executes a request with body decompression and preserved response trailers.
+   *
+   * @param req - Request to send; enable stream to avoid buffering the response body.
+   * @returns A buffered or streaming response. Trailers share Undici's live record;
+   * they are complete on resolution for buffered responses, or after successful
+   * body consumption for streaming responses. Aborted bodies may have incomplete trailers.
+   * Binary streaming bodies expose bodySignal when a request signal is provided;
+   * post-headers abort rejects reads with its exact reason and releases source I/O,
+   * including decompression transforms. Buffered responses do not expose bodySignal.
+   */
+  public execute(
+    req: ExtendedTransportRequest,
+  ): Promise<TransportResponse & { readonly bodySignal?: AbortSignal }> {
     const signal = req.signal;
+
     if (signal?.aborted) {
       return Promise.reject(abortError(signal.reason));
     }
@@ -217,6 +158,7 @@ export class UndiciTransport implements HyperTransport {
 
     const configStealth = this.config.stealth;
     const reqStealth = req.stealth;
+
     const stealth = reqStealth
       ? configStealth
         ? { ...configStealth, ...reqStealth }
@@ -224,6 +166,7 @@ export class UndiciTransport implements HyperTransport {
       : configStealth;
 
     let headers: Record<string, string>;
+
     if (req.headers) {
       headers = normalizeHeaders(req.headers);
     } else {
@@ -244,48 +187,79 @@ export class UndiciTransport implements HyperTransport {
       body,
       signal,
     };
+
     if (this.isExternal) {
       options.origin = parsed.origin;
     }
 
-    return pool.request(options).then(async (response) => {
+    return pool.request(options).then((response) => {
       const responseHeaders = response.headers as Record<string, string | string[]>;
       const ce = responseHeaders["content-encoding"];
       const encoding = Array.isArray(ce) ? ce[0] : ce;
 
       if (req.stream === true) {
-        let nodeBody: Readable = response.body;
+        let webBody: ReadableStream<Uint8Array> & TransportStreamExtensions;
 
         if (encoding) {
-          nodeBody = createDecompressNodeStream(nodeBody, encoding);
+          webBody = createDecompressWebStream(response.body, encoding, signal);
           delete responseHeaders["content-encoding"];
+          delete responseHeaders["content-length"];
+        } else {
+          webBody = toWebStream(response.body, signal);
         }
 
         return {
           status: response.statusCode,
           headers: responseHeaders,
+          trailers: response.trailers,
           url: parsed.fullUrl,
-          body: toTransportStream(nodeBody),
+          body: webBody,
+          ...(signal && !response.body.readableObjectMode && !response.body.readableEncoding
+            ? { bodySignal: signal }
+            : {}),
         };
       }
 
-      const rawBody = new Uint8Array(await response.body.arrayBuffer());
+      return response.body.arrayBuffer().then((buffer) => {
+        const rawBody = new Uint8Array(buffer);
 
-      const payload = encoding ? await decompressBuffer(rawBody, encoding) : rawBody;
+        if (!encoding) {
+          return {
+            status: response.statusCode,
+            headers: responseHeaders,
+            trailers: response.trailers,
+            url: parsed.fullUrl,
+            body: rawBody,
+          };
+        }
 
-      if (encoding) {
-        delete responseHeaders["content-encoding"];
-      }
+        return decompressBuffer(rawBody, encoding).then((payload) => {
+          delete responseHeaders["content-encoding"];
+          delete responseHeaders["content-length"];
 
-      return {
-        status: response.statusCode,
-        headers: responseHeaders,
-        url: parsed.fullUrl,
-        body: payload as TransportResponsePayload,
-      };
+          return {
+            status: response.statusCode,
+            headers: responseHeaders,
+            trailers: response.trailers,
+            url: parsed.fullUrl,
+            body: payload,
+          };
+        });
+      });
     });
   }
 
+  /**
+   * @ru Возвращает поток тела без распаковки и живой объект завершающих заголовков.
+   * @en Returns an undecoded body stream and a live response trailer record.
+   *
+   * @param url - Absolute URL or path relative to the configured base URL.
+   * @param method - HTTP request method.
+   * @param headers - Request headers.
+   * @param signal - Optional cancellation signal.
+   * @param body - Optional request body supported by Undici.
+   * @returns A streaming response; trailers are complete only after successful body consumption.
+   */
   public rawRequest(
     url: string,
     method: string,
@@ -303,20 +277,31 @@ export class UndiciTransport implements HyperTransport {
       body: (body ?? null) as Dispatcher.DispatchOptions["body"],
       signal,
     };
+
     if (this.isExternal) {
       options.origin = parsed.origin;
     }
 
-    return pool.request(options).then((response) => {
-      return {
-        status: response.statusCode,
-        headers: response.headers as Record<string, string | string[]>,
-        url: parsed.fullUrl,
-        body: response.body as unknown as TransportResponsePayload,
-      };
-    });
+    return pool.request(options).then((response) => ({
+      status: response.statusCode,
+      headers: response.headers as Record<string, string | string[]>,
+      trailers: response.trailers,
+      url: parsed.fullUrl,
+      body: toWebStream(response.body),
+    }));
   }
 
+  /**
+   * @ru Возвращает ответ с ленивым чтением тела и живым объектом завершающих заголовков.
+   * @en Returns a response with deferred body consumption and a live trailer record.
+   *
+   * @param url - Absolute URL or path relative to the configured base URL.
+   * @param method - HTTP request method.
+   * @param headers - Request headers.
+   * @param signal - Optional cancellation signal.
+   * @returns Response metadata and a single-use arrayBuffer reader without decompression.
+   * Trailers are complete after the reader fulfills; failed reads may leave them incomplete.
+   */
   public fastRequest(
     url: string,
     method: string,
@@ -325,6 +310,7 @@ export class UndiciTransport implements HyperTransport {
   ): Promise<{
     status: number;
     headers: Record<string, string | string[]>;
+    trailers: Readonly<Record<string, string>>;
     arrayBuffer: () => Promise<ArrayBuffer>;
   }> {
     const parsed = this.parseUrlCached(url);
@@ -337,28 +323,36 @@ export class UndiciTransport implements HyperTransport {
       body: null,
       signal,
     };
+
     if (this.isExternal) {
       options.origin = parsed.origin;
     }
 
     return pool.request(options).then((response) => {
       const nodeBody = response.body;
+
       return {
         status: response.statusCode,
         headers: response.headers as Record<string, string | string[]>,
+        trailers: response.trailers,
         arrayBuffer: () => nodeBody.arrayBuffer(),
       };
     });
   }
 
   private getPool(origin: string, stealth?: StealthOptions): Pool {
-    if (!stealth && origin === this.defaultOrigin) return this.pool as Pool;
+    if (!stealth && origin === this.defaultOrigin) {
+      return this.pool as Pool;
+    }
+
     const poolKey = stealth ? this.buildPoolKey(origin, stealth) : origin;
     const existing = this.pools.get(poolKey);
+
     if (existing) return existing;
 
     const created = this.createNewPool(origin, stealth);
     this.pools.set(poolKey, created);
+
     return created;
   }
 
@@ -369,6 +363,8 @@ export class UndiciTransport implements HyperTransport {
   private createNewPool(origin: string, stealth?: StealthOptions): Pool {
     const tlsConnectOptions: tls.ConnectionOptions = {};
 
+    const allowH2 = stealth?.http2 ?? this.poolOptions.allowH2;
+
     if (stealth?.ciphers) {
       tlsConnectOptions.ciphers = stealth.ciphers;
     } else if (stealth?.fingerprint) {
@@ -377,17 +373,19 @@ export class UndiciTransport implements HyperTransport {
 
     const connectFactory: UndiciConnectorFn = (options, callback) => {
       let port = typeof options.port === "string" ? parseInt(options.port, 10) : options.port;
+
       if (!port || Number.isNaN(port)) {
         port = options.protocol === "https:" ? 443 : 80;
       }
 
-      const host = options.host;
-      if (host === undefined) {
-        callback(new Error("Missing host in connect options"), null);
+      const hostname = options.hostname;
+
+      if (hostname === undefined) {
+        callback(new Error("Missing hostname in connect options"), null);
         return;
       }
 
-      const socket = net.connect(port, host);
+      const socket = net.connect(port, hostname);
       socket.setNoDelay(true);
 
       if (stealth?.fragment === "split") {
@@ -417,6 +415,7 @@ export class UndiciTransport implements HyperTransport {
             chunk.length > 5
           ) {
             isFirstWrite = false;
+
             const splitPos = 3;
             const part1 = chunk.subarray(0, splitPos);
             const part2 = chunk.subarray(splitPos);
@@ -433,21 +432,30 @@ export class UndiciTransport implements HyperTransport {
 
       socket.once("connect", () => {
         socket.removeListener("error", onSocketError);
+
         if (options.protocol === "https:") {
-          const tlsSocket = tls.connect({
-            host,
+          const servername = options.servername || hostname;
+
+          const tlsOptions: tls.ConnectionOptions = {
+            host: hostname,
             port,
             socket,
             ciphers: tlsConnectOptions.ciphers,
-            servername: options.servername || host,
-            ALPNProtocols: (options as { ALPNProtocols?: string[] }).ALPNProtocols,
+            ALPNProtocols: allowH2 ? ["h2", "http/1.1"] : ["http/1.1"],
             rejectUnauthorized: this.config.network?.rejectUnauthorized ?? true,
-          });
+          };
+
+          if (net.isIP(servername) === 0) {
+            tlsOptions.servername = servername;
+          }
+
+          const tlsSocket = tls.connect(tlsOptions);
 
           const onTlsError = (err: Error) => {
             tlsSocket.removeListener("secureConnect", onTlsSecure);
             callback(err, null);
           };
+
           const onTlsSecure = () => {
             tlsSocket.removeListener("error", onTlsError);
             callback(null, tlsSocket);
@@ -470,13 +478,14 @@ export class UndiciTransport implements HyperTransport {
       connections: this.poolOptions.connections,
       pipelining: this.poolOptions.pipelining,
       keepAliveTimeout: this.poolOptions.keepAliveTimeout,
-      allowH2: stealth?.http2 ?? this.poolOptions.allowH2,
+      allowH2,
       connect: isCustomConnectRequired ? connectFactory : undefined,
     });
   }
 
   public async close(): Promise<void> {
     if (this.isExternal) return;
+
     const promises: Promise<void>[] = [];
 
     const poolLifecycle = this.pool as Dispatcher & {
@@ -488,11 +497,11 @@ export class UndiciTransport implements HyperTransport {
       promises.push(poolLifecycle.close());
     }
 
-    for (const p of this.pools.values()) {
-      if (typeof p.close === "function") {
-        promises.push(p.close());
-      } else if (typeof p.destroy === "function") {
-        promises.push(p.destroy());
+    for (const pool of this.pools.values()) {
+      if (typeof pool.close === "function") {
+        promises.push(pool.close());
+      } else if (typeof pool.destroy === "function") {
+        promises.push(pool.destroy());
       }
     }
 
@@ -501,11 +510,13 @@ export class UndiciTransport implements HyperTransport {
     this.cookieStore.clear();
     this.cookieStringCache.clear();
     this.responseCache?.clear();
+
     await Promise.all(promises);
   }
 
   public async destroy(): Promise<void> {
     if (this.isExternal) return;
+
     const promises: Promise<void>[] = [];
 
     const poolLifecycle = this.pool as Dispatcher & {
@@ -519,11 +530,11 @@ export class UndiciTransport implements HyperTransport {
       promises.push(poolLifecycle.close());
     }
 
-    for (const p of this.pools.values()) {
-      if (typeof p.destroy === "function") {
-        promises.push(p.destroy());
-      } else if (typeof p.close === "function") {
-        promises.push(p.close());
+    for (const pool of this.pools.values()) {
+      if (typeof pool.destroy === "function") {
+        promises.push(pool.destroy());
+      } else if (typeof pool.close === "function") {
+        promises.push(pool.close());
       }
     }
 
@@ -532,6 +543,7 @@ export class UndiciTransport implements HyperTransport {
     this.cookieStore.clear();
     this.cookieStringCache.clear();
     this.responseCache?.clear();
+
     await Promise.all(promises);
   }
 }

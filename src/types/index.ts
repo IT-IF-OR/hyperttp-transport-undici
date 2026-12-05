@@ -1,5 +1,4 @@
-import type { ReadableStream } from "stream/web";
-import type { Dispatcher } from "undici";
+import type { Dispatcher } from "undici/index.js";
 
 /**
  * @ru Имя отпечатка TLS-профиля, имитирующего реальный браузер.
@@ -134,7 +133,10 @@ export interface UndiciTransportConfig {
   stealth?: StealthOptions;
 
   network?: {
-    /** Enables HTTP/2 (ALPN h2) for generated connection pools. Default: true. Response trailers are unavailable. */
+    /**
+     * @ru Включает HTTP/2 (ALPN h2) для создаваемых пулов. По умолчанию true.
+     * @en Enables HTTP/2 (ALPN h2) for generated connection pools. Default: true.
+     */
     http2?: boolean;
     maxConcurrent?: number;
     pipelining?: number;

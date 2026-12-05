@@ -1,5 +1,5 @@
 import type { AddressInfo } from "node:net";
-import { createBenchmarkServer } from "./benchmarkServer";
+import { createBenchmarkServer } from "./benchmarkServer.js";
 
 function isAddressInUseError(error: unknown): boolean {
   return (
